@@ -2,7 +2,7 @@
 
 UEFI GOP framebuffer and MobileFramebuffer integration.
 
-CPU and GPU scanout are supported. With `vsync=<Hz>`, a work-loop timer sends the MobileFramebuffer vsync message to the compositor.
+CPU and GPU scanout are supported (`#26`–`#32`: multi-layer `CTL_FLUSH` latch, UBWC anchor cache, HW VBlank `CoarseOvershoot` fix `#30`, unified PM standby lock DAG `#32`, plus local `native_legacy_direct_snapshot_ok()` / `panel_off` guard). With `vsync=<Hz>`, a work-loop timer sends the MobileFramebuffer vsync message to the compositor.
 
 Swaps carry one full-screen surface: 8-bit BGRA, plain or in the one-plane compressed spelling, or half-float RGBA. With `dpu-scanout=2` the display pipes fetch an 8-bit surface themselves. A half-float surface cannot be fetched: the GPU client converts it into the scanout memory (`fb-gpu=1`), or the CPU does when no client takes it. `fb-half=2` reads half-float values as already encoded. A render server that takes the device for a virtual machine presents half float. `native_legacy_formats` counts the swaps of each format, the swaps refused for their format and the frames on each path.
 
