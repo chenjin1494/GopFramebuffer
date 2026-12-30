@@ -398,6 +398,11 @@ extern "C" void native_legacy_gpu_fallback_observed(int status);
 extern "C" {volatile uint64_t native_legacy_early_retires,native_legacy_early_failures;}
 // Swaps the family gave up on after waiting 5 s for them (cancelSwapsAfterTimeout).
 extern "C" {volatile uint64_t native_legacy_swap_timeouts;}
+// Read-only blank/SwapWait diagnostic telemetry (24C101 offsets guarded by !NATIVE_LEGACY_MACOS):
+// [0] val_reason5 [1] val_wantBlank [2] val_dup_ptr [3] val_last_id [4] val_last_upd [5] val_last_opt2
+// [6] retire_fail [7] ret_last_id [8] ret_pre_8636 [9] ret_post_8636
+// [10] cancel_cnt [11] cancel_flags [12] cancel_8636 [13] cancel_id [14] kick_blank_ok [15] kick_blank_skip
+extern "C" {volatile uint32_t native_legacy_swap_dbg[16];}
 // Display refresh tick (boot-arg vsync=<Hz>, 0 or absent: off). The original family sends the compositor's vsync message (type 5)
 // through native_legacy_vsync_notify, the unchanged original sender, but only a platform subclass calls it from the panel's vblank and
 // that subclass is not part of this port: without it the render server never saw a vsync. The GOP scanout has no vblank interrupt, so a
@@ -4586,16 +4591,17 @@ public:
                    !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
                     native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;
                 }
-                if(snapshotPin.deferFallbackKickIfActive())return true;
-                if(hasActiveGpuPresenter())return true;
+                if(snapshotPin.deferFallbackKickIfActive()){native_legacy_swap_dbg[15]|=1u;return true;}
+                if(hasActiveGpuPresenter()){native_legacy_swap_dbg[15]|=2u;return true;}
                 if(!directBoot) {
                     const WakeStatus ws=waitDisplayAwake();
                     if(ws!=WakeStatus::Ready) {
+                        native_legacy_swap_dbg[15]|=4u;
                         if(ws==WakeStatus::Deferred || systemSleepingNow())(void)armWakePoll();
                         return true;
                     }
                 }
-                if(!native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
+                if(!native_legacy_prepare_scanout()){native_legacy_swap_dbg[15]|=8u;native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
                 if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                     bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
                     native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return true;
@@ -4604,40 +4610,48 @@ public:
                 const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
                 if(backendActive && ops && ops->blank) {
                     if(!displayHardwareReady()) {
-                        (void)armWakePoll();
-                        return true;
-                    }
-                    const bool wasLive=!directBoot;
-                    latchCoarseWake=false;
-                    if(latchTimer)latchTimer->cancelTimeout();
-                    vsyncPllAnchor=0;
-                    if(phase1)lastConfirmedLatchUs=0;
-                    (void)ops->blank(ops->context,true);
-                    shownSlot=-1;
-                    {
-                        const IOInterruptState st=mlLock();
-                        directBoot=true;
-                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
-                            ml->shownSlots[l]=-1;
-                            ml->pendingSlots[l]=-1;
-                            ml->stagedSlots[l]=-1;
-                            ml->curLayerState[l]={};
-                            ml->nextLayerState[l]={};
+                        if(!directBoot) {
+                            native_legacy_swap_dbg[15]|=16u;
+                            (void)armWakePoll();
+                            return true;
                         }
-                        ml->curBackground=0u;
-                        ml->nextBackground=0u;
-                        ml->reservedSlotMask=0u;
-                        ml->pendingHasCounter=false;
-                        ml->pendingActiveCount=0u;
-                        ml->activeRequest=nullptr;
-                        mlSyncValidatedStateLocked();
-                        mlUnlock(st);
+                        // Already blanked to boot with standby/panel-off closing MMIO: retire the
+                        // redundant idempotent black blank without touching DPU MMIO or stranding it
+                        // in head for SwapWait's 5 s timeout.
+                    } else {
+                        const bool wasLive=!directBoot;
+                        latchCoarseWake=false;
+                        if(latchTimer)latchTimer->cancelTimeout();
+                        vsyncPllAnchor=0;
+                        if(phase1)lastConfirmedLatchUs=0;
+                        (void)ops->blank(ops->context,true);
+                        shownSlot=-1;
+                        {
+                            const IOInterruptState st=mlLock();
+                            directBoot=true;
+                            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                                ml->shownSlots[l]=-1;
+                                ml->pendingSlots[l]=-1;
+                                ml->stagedSlots[l]=-1;
+                                ml->curLayerState[l]={};
+                                ml->nextLayerState[l]={};
+                            }
+                            ml->curBackground=0u;
+                            ml->nextBackground=0u;
+                            ml->reservedSlotMask=0u;
+                            ml->pendingHasCounter=false;
+                            ml->pendingActiveCount=0u;
+                            ml->activeRequest=nullptr;
+                            mlSyncValidatedStateLocked();
+                            mlUnlock(st);
+                        }
+                        if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
                     }
-                    if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
                 } else {
                     directToBoot();
                 }
                 hasBackendLayout=false;
+                native_legacy_swap_dbg[14]=native_legacy_swap_dbg[14]+1u;
                 noteScanTaken(request,&scanBlank);
                 shadowValid=false;
                 transferred=true;
@@ -5235,6 +5249,7 @@ public:
 #endif
             ml->activeRequest=nullptr;
         } else if(!activateOnlyPendingSwap(request)) {
+            native_legacy_swap_dbg[6]=native_legacy_swap_dbg[6]+1u;
             return false;
         }
         scanReturnRetired(request);
@@ -5255,8 +5270,23 @@ public:
         }
 #else
         pendingSwapTime=confirmedTime;
+        {
+            const auto *rb=reinterpret_cast<const unsigned char *>(request);
+            uint32_t sid=0,pre=0;
+            memcpy(&sid,rb+1140u,4);
+            memcpy(&pre,reinterpret_cast<const unsigned char *>(this)+8636u,4);
+            native_legacy_swap_dbg[7]=sid;
+            native_legacy_swap_dbg[8]=pre;
+        }
 #endif
         IOMobileFramebufferLegacy::completeCurrentSwap();
+#if !defined(NATIVE_LEGACY_MACOS) || !NATIVE_LEGACY_MACOS
+        {
+            uint32_t post=0;
+            memcpy(&post,reinterpret_cast<const unsigned char *>(this)+8636u,4);
+            native_legacy_swap_dbg[9]=post;
+        }
+#endif
         pendingSwapTime=0;
         pendingSwapAbsTime=0;
         if(ml && validatedCount()>8u)mlPruneStaleValidated();
@@ -5288,6 +5318,23 @@ public:
     // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
     bool cancelSwapsAfterTimeout() override {
         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+        native_legacy_swap_dbg[10]=uint32_t(native_legacy_swap_timeouts);
+#if !defined(NATIVE_LEGACY_MACOS) || !NATIVE_LEGACY_MACOS
+        {
+            const auto *sb=reinterpret_cast<const unsigned char *>(this);
+            const unsigned char *cur=nullptr,*hd=nullptr;
+            uint32_t v8636=0,cid=0;
+            memcpy(&cur,sb+8192u,sizeof(cur));
+            memcpy(&hd,sb+8200u,sizeof(hd));
+            memcpy(&v8636,sb+8636u,4);
+            if(cur)memcpy(&cid,cur+1140u,4);
+            else if(hd)memcpy(&cid,hd+1140u,4);
+            native_legacy_swap_dbg[11]=(cur?1u:0u)|(hd?2u:0u)|(latchRequest?4u:0u)|(transferred?8u:0u)|
+                (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE)?16u:0u)|(panelPowerOff?32u:0u);
+            native_legacy_swap_dbg[12]=v8636;
+            native_legacy_swap_dbg[13]=cid;
+        }
+#endif
         disarmFenceWatch();
         if(fenceTimer)fenceTimer->cancelTimeout();
         if(latchTimer)latchTimer->cancelTimeout();
@@ -5802,6 +5849,18 @@ public:
                 handOffConsole();
 #endif
                 stat(0);note(1,-1,request);
+                {
+                    static const OriginalLegacySwapRequest *lastValReq;
+                    if(reason==5)native_legacy_swap_dbg[0]=native_legacy_swap_dbg[0]+1u;
+                    if(wantBlank)native_legacy_swap_dbg[1]=native_legacy_swap_dbg[1]+1u;
+                    if(request==lastValReq)native_legacy_swap_dbg[2]=native_legacy_swap_dbg[2]+1u;
+                    lastValReq=request;
+                    const auto *bytes=reinterpret_cast<const unsigned char *>(request);
+                    auto word=[&](unsigned offset){uint32_t value=0;if(bytes)memcpy(&value,bytes+offset,4);return value;};
+                    native_legacy_swap_dbg[3]=word(1140u);
+                    native_legacy_swap_dbg[4]=word(kRequestMasks);
+                    native_legacy_swap_dbg[5]=word(kRequestOptions+8u);
+                }
                 const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
             }
         } else {

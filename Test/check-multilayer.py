@@ -190,6 +190,7 @@ static bool nativeReadSurfaceVideo(OSObject *, uint32_t, const native_dpu::Geome
 static uint32_t native_legacy_formats[10];
 static uint32_t native_legacy_swapstat[16];
 static uint32_t native_legacy_direct[14];
+static uint32_t native_legacy_swap_dbg[16];
 static uint32_t native_legacy_panel_off;
 static bool gPanelBlanked = false;
 static const NativeDpuBackendOps *gDpuBackendOps = nullptr;
@@ -813,6 +814,40 @@ int main() {
     uint32_t blankPx = 0;
     std::memcpy(&blankPx, bootFb.data(), 4);
     assert(blankPx == 0xff000000U);
+
+    /* 6d. Duplicate black blank swap while directBoot=true and MMIO is closed by standby retires
+     * immediately without calling ops->blank(true), arming wakePoll, or stranding head for 5 s. */
+    const unsigned blankBeforeDup = gB.blankCalls;
+    const unsigned finishesBeforeDup = d.finishCalls;
+    const unsigned directBootBeforeDup = native_legacy_direct[8];
+    d.mmioReady = false;
+    d.wakePollArmed = false;
+    native_legacy_swap_dbg[15] = 0u;
+    auto reqBlackBlank2 = makeMlReq(noSurfs, sRects, dRects, 0x80000007U, 0x80000007U, 0xff000000U);
+    assert(d.validateSwapMultiLayer(&reqBlackBlank2));
+    assert(d.kickOnceMultiLayer(&reqBlackBlank2));
+    assert(gB.blankCalls == blankBeforeDup);
+    assert(!d.wakePollArmed);
+    assert(d.finishCalls == finishesBeforeDup + 1u);
+    assert(native_legacy_direct[8] == directBootBeforeDup);
+    assert(native_legacy_swap_dbg[15] == 0u);
+    /* Contrast: non-blanked live display (directBoot=false) with MMIO closed MUST still defer. */
+    d.directBoot = false;
+    const unsigned finishesBeforeDefer = d.finishCalls;
+    auto reqBlackBlank3 = makeMlReq(noSurfs, sRects, dRects, 0x80000007U, 0x80000007U, 0xff000000U);
+    assert(d.validateSwapMultiLayer(&reqBlackBlank3));
+    assert(d.kickOnceMultiLayer(&reqBlackBlank3));
+    assert(gB.blankCalls == blankBeforeDup);
+    assert(d.wakePollArmed);
+    assert(d.finishCalls == finishesBeforeDefer);
+    assert((native_legacy_swap_dbg[15] & 16u) != 0u);
+    d.removeValidated(&reqBlackBlank3);
+    d.mlSyncValidatedState();
+    d.mmioReady = true;
+    d.directBoot = true;
+    d.wakePollArmed = false;
+    d.transferred = false;
+    native_legacy_swap_dbg[15] = 0u;
 
     /* Wake from blank into a 0-layer solid-color backdrop -> calls blank(false), samples frameCounter, forces full program! */
     auto reqSolidWake = makeMlReq(noSurfs, sRects, dRects, 0x80000000U, 0x80000000U, 0xff223344U);
