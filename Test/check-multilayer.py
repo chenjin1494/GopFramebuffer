@@ -30,7 +30,7 @@ arm_latch_timer_method = extract('    void armLatchTimer(bool initial) {', '    
 latch_tick_method = extract('    void latchTick() {', '    // Back to the boot loader')
 direct_to_boot_method = extract('    void directToBoot() {', '    bool vsyncWanted() const {')
 kick_ml_method = extract('    // Multi-layer direct scanout execution path.', '    void kickOnce() {')
-validate_ml_method = extract('    bool validateSwapMultiLayer(', '    bool validateSwap(')
+validate_ml_method = extract('    bool mlBuildSwapPlan(', '    bool validateSwap(')
 
 methods_code = '\n'.join([
     ml_types_and_helpers,
@@ -427,10 +427,12 @@ struct Display {
     bool hasActiveGpuPresenter() const { return gpuPresenter != nullptr; }
     bool systemSleepingNow() const { return sleeping; }
     bool displayMmioReady() const { return mmioReady && !sleeping; }
+    bool displayHardwareReady() const { return displayMmioReady(); }
     bool armWakePoll() { wakePollArmed = true; ++wakePollArms; if (latchTimer) latchTimer->setTimeoutUS(10000); return latchTimer != nullptr; }
     void wakePollTick() { wakePollArmed = false; ++wakePollTicks; }
     bool latchSuspended = false, latchLateLogged = false;
     unsigned wakePollAttempts = 0;
+    uint32_t hwVblankWatchdogMisses = 0;
     uint32_t unconfirmedSlotMask = 0;
     uint64_t vblankOwnerId = 1;
     struct ConfirmedDeferred { const OriginalLegacySwapRequest *request; uint64_t confirmedTime; } confirmedDeferred[4] = {};
@@ -479,6 +481,12 @@ struct Display {
     Timer *latchTimer = &latchTimerObj;
     Timer vsyncTimerObj;
     Timer *vsyncTimer = &vsyncTimerObj;
+    Timer fenceTimerObj;
+    Timer *fenceTimer = &fenceTimerObj;
+    uint64_t fenceSince = 0;
+    bool fenceCaptured = false, fenceSlow = false;
+    void disarmFenceWatch() {}
+    bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *r) { return r && r == pendingReq; }
     native_dpu::FetchLayout lastBackendLayout = {};
     native_display::ScanReturn scanReturn;
     native_display::SnapshotPin snapshotPin;

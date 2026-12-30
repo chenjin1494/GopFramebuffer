@@ -259,6 +259,7 @@ struct Display {
     const OriginalLegacySwapRequest *pendingReq = nullptr;
     const OriginalLegacySwapRequest *nextUntaken = nullptr;
     const OriginalLegacySwapRequest *latchRequest = nullptr;
+    const OriginalLegacySwapRequest *fenceFor = nullptr;
     const OriginalLegacySwapRequest *stagedRequest = nullptr;
     const OriginalLegacySwapRequest *gpuRequest = nullptr;
     uint64_t gpuTraceRequest = 0, gpuLength = 0, latchStart = 0, obsValidatedUs = 0;
@@ -278,6 +279,8 @@ struct Display {
 
     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
     void handOffConsole() { ++handoffCalls; }
+    bool mlAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *) { return false; }
+    bool mlIsQueuedSwap(const OriginalLegacySwapRequest *) const { return false; }
     bool isValidated(const OriginalLegacySwapRequest *r) const {
         for (auto *e : validated) if (e && e == r) return true;
         return false;
