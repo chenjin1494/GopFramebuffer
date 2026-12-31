@@ -913,6 +913,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bool pendingHasCounter;
         uint32_t pendingStartCounter;
         uint32_t pendingActiveCount;
+        struct StagedSwap {
+            int slots[native_dpu::kMaxLayers];
+            int updatedSlots[native_dpu::kMaxLayers];
+            unsigned updatedCount;
+            unsigned activeCount;
+            uint32_t background;
+            native_dpu::LayerDesc descs[native_dpu::kMaxLayers];
+            uint32_t resMask;
+            bool active;
+        } staged;
         const OriginalLegacySwapRequest *activeRequest;
         ValidatedPlan plans[kPlanSlots];
         uint64_t nextPlanSeq;
@@ -1168,6 +1178,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         ml->valBackground=ml->curBackground;
         mlUnlock(st);
         for(unsigned l=0;l<native_dpu::kMaxLayers;++l){ml->pendingSlots[l]=-1;ml->stagedSlots[l]=-1;}
+        ml->staged={};
         ml->allocatingSlotMask=0u;
         ml->pendingHasCounter=false;
         ml->pendingActiveCount=0u;
@@ -1354,6 +1365,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedReady=false;
         stagedContentHash=0;stagedObs5FrameId=0;stagedFenceWaitUs=0;stagedDigestFlags=0;
         stagedE1={};
+        if(ml) {
+            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->stagedSlots[l]=-1;
+            ml->staged={};
+        }
     }
     void disarmFenceWatch() {
         if(fenceWatchArmed) {
@@ -2306,6 +2321,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
     }
     void flipStagedNow() {
+        if(ml){mlFlipStagedNow();return;}
         if(!stagedRequest || stagedSlot<0)return;
         if(stagedRequest!=pendingSwapRequest()) {
             untake(stagedRequest);
@@ -2351,6 +2367,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(gopDirectPipeline)tryStageNext();
     }
     void advanceStagedFence() {
+        if(ml){mlAdvanceStagedFence();return;}
         if(!stagedRequest || stagedSlot<0 || stagedReady)return;
         if(!gpuWrote(stagedRequest,&directSlots[stagedSlot],&stagedE1))return;
         stagedFenceWaitUs=lastFenceWaitUs;
@@ -2618,7 +2635,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 ml->curLayerState[l]=ml->nextLayerState[l];
             }
             ml->curBackground=ml->nextBackground;
-            ml->reservedSlotMask=0u;
+            if(!stagedRequest)ml->reservedSlotMask=0u;
             ml->pendingHasCounter=false;
             ml->pendingActiveCount=0u;
             mlUnlock(st);
@@ -2684,6 +2701,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         hasBackendLayout=false;
         shownSlot=-1;
         if(ml) {
+            if(stagedRequest)mlClearStaged(true);
             const IOInterruptState st=mlLock();
             directBoot=true;
             for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
@@ -2693,6 +2711,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 ml->curLayerState[l]={};
                 ml->nextLayerState[l]={};
             }
+            ml->staged={};
             ml->curBackground=0u;
             ml->nextBackground=0u;
             ml->reservedSlotMask=0u;
@@ -4550,6 +4569,256 @@ public:
     }
     // Multi-layer direct scanout execution path. Returns true when handled (flipped, blanked, deferred on fence,
     // or retired); returns false ONLY when a single BGRA/RGhA layer failed direct mapping and may safely use CPU/GPU fallback.
+    void mlClearStaged(bool releaseRes=true) {
+        const OriginalLegacySwapRequest *old=stagedRequest;
+        if(old && fenceFor==old) {
+            disarmFenceWatch();
+            if(fenceTimer)fenceTimer->cancelTimeout();
+            fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
+        }
+        stagedRequest=nullptr;
+        stagedReady=false;
+        stagedE1={};
+        if(ml) {
+            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->stagedSlots[l]=-1;
+            ml->staged={};
+        }
+        if(releaseRes)mlReleaseReservations();
+    }
+    void mlFlipStagedNow() {
+        if(!ml || !stagedRequest || !ml->staged.active)return;
+        const OriginalLegacySwapRequest *request=stagedRequest;
+        if(request!=pendingSwapRequest()) {
+            mlClearStaged(true);
+            transferred=false;
+            kickSwapQueue();
+            return;
+        }
+        // Verify staged SMMU slots still match the staged descriptors (never flip stale IOVA).
+        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+            if(!ml->staged.descs[l].active)continue;
+            const int s=ml->staged.slots[l];
+            if(s<0 || unsigned(s)>=MultiLayerState::kMaxSlots ||
+               ml->slots[s].iova!=ml->staged.descs[l].iova || !ml->slots[s].memory) {
+                mlClearStaged(true);
+                transferred=false;
+                kickSwapQueue();
+                return;
+            }
+        }
+        const WakeStatus ws=waitDisplayAwake();
+        if(ws!=WakeStatus::Ready) {
+            mlClearStaged(true);
+            transferred=false;
+            if(ws==WakeStatus::Deferred || systemSleepingNow())(void)armWakePoll();
+            return;
+        }
+        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+        if(directBoot) {
+            hasBackendLayout=false;
+            if(ops && ops->blank)(void)ops->blank(ops->context,false);
+        }
+        ml->pendingHasCounter=false;
+        ml->pendingStartCounter=0u;
+        bool armedVblankForCounter=false;
+        if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+            if(backendActive && gopHwVblank && displayMmioReady()) {
+                if(armVblankFor(vblankOwnerId,true))armedVblankForCounter=true;
+            }
+            const uint32_t fc=ops->frameCounter(ops->context);
+            if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
+        }
+        int slots[native_dpu::kMaxLayers];
+        native_dpu::LayerDesc descs[native_dpu::kMaxLayers];
+        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+            slots[l]=ml->staged.slots[l];
+            descs[l]=ml->staged.descs[l];
+        }
+        const unsigned activeCount=ml->staged.activeCount;
+        const uint32_t background=ml->staged.background;
+        const E1Snapshot e1Snap=stagedE1;
+        if(flipLayers(descs,native_dpu::kMaxLayers,background)) {
+            mlReleaseReservations();
+            {
+                const IOInterruptState st=mlLock();
+                directBoot=false;
+                mlUnlock(st);
+            }
+            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+                ml->pendingSlots[l]=slots[l];
+                if(descs[l].active) {
+                    ml->nextLayerState[l]={true,descs[l].format,descs[l].transfer,descs[l].stride,
+                                           descs[l].geom,descs[l].video,descs[l].ubwc};
+                } else {
+                    ml->nextLayerState[l]={};
+                }
+            }
+            ml->nextBackground=background;
+            ml->pendingActiveCount=activeCount;
+            pendingSlot=slots[0];
+            pendingE1=e1Snap;
+            mlClearStaged(false);
+            const void *scanPage=(slots[0]>=0 && ml->slots[slots[0]].memory)
+                ? static_cast<const void *>(ml->slots[slots[0]].memory)
+                : static_cast<const void *>(&scanBlank);
+            noteScanTaken(request,scanPage);
+            native_legacy_swap_stage(1);
+            native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+            stat(9);note(4,slots[0],request);noteFlipDelay(request);
+            shadowValid=false;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+            if(activateOnlyPendingSwap(request))ml->activeRequest=request;
+#endif
+            latchRequest=request;transferred=true;
+            latchStart=mach_absolute_time();armLatchTimer(true);
+            if(gopDirectPipeline)mlTryStageNext();
+            return;
+        }
+        ml->pendingHasCounter=false;
+        ml->pendingStartCounter=0u;
+        if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {
+            (void)armVblankFor(vblankOwnerId,false);
+        }
+        mlClearStaged(true);
+        transferred=false;
+        kickSwapQueue();
+    }
+    void mlAdvanceStagedFence() {
+        if(!ml || !stagedRequest || !ml->staged.active || stagedReady)return;
+        if(!gpuWroteLayers(stagedRequest,ml->staged.updatedSlots,ml->staged.updatedCount,&stagedE1))return;
+        stagedReady=true;
+        if(!latchRequest && !snapshotPin.hasDeferredRetire())mlFlipStagedNow();
+    }
+    void mlTryStageNext() {
+        if(!ml || !gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass || directBoot)return;
+        if(fenceFor || snapshotPin.active() || hasActiveGpuPresenter())return;
+        if(!logicalPmReady() || !bootMapping || !primary)return;
+        if(panelPowerOff || standbyRequested || systemSleepingNow() || !displayMmioReady())return;
+        const OriginalLegacySwapRequest *next=firstUntaken();
+        if(!next || next==latchRequest || !mlIsValidated(next))return;
+        if(presentNotDue(next))return;
+        ValidatedPlan plan={};
+        if(!mlCopyValidatedPlan(next,&plan))return;
+        // Inherit non-updated layers/background from the currently latching swap (nextLayerState/pendingSlots).
+        if(!plan.bgUpdated)plan.background=ml->nextBackground;
+        plan.activeMask=0u;
+        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+            if(!plan.layers[l].updated) {
+                const LayerCurState &pend=ml->nextLayerState[l];
+                plan.layers[l].active=pend.active;
+                plan.layers[l].format=pend.format;
+                plan.layers[l].transfer=pend.transfer;
+                plan.layers[l].stride=pend.stride;
+                plan.layers[l].geom=pend.geom;
+                plan.layers[l].video=pend.video;
+                plan.layers[l].ubwc=pend.ubwc;
+                plan.layers[l].scaled=pend.active && pend.geom.scaled();
+                plan.layers[l].surface=nullptr;
+            }
+            if(plan.layers[l].active)plan.activeMask|=(1u<<l);
+        }
+        plan.blank=(plan.activeMask==0u);
+        // Never pre-stage blank/standby swaps; preserve FIX-44 blank/wake serialization unchanged.
+        if(plan.blank)return;
+        int slots[native_dpu::kMaxLayers]={-1,-1,-1,-1};
+        int updatedSlots[native_dpu::kMaxLayers]={-1,-1,-1,-1};
+        unsigned updatedCount=0u,activeCount=0u;
+        native_dpu::LayerDesc descs[native_dpu::kMaxLayers]={};
+        bool ok=true;
+        ml->allocatingSlotMask=0u;
+        for(unsigned l=0;l<native_dpu::kMaxLayers && ok;++l) {
+            if(!plan.layers[l].active)continue;
+            if(!plan.layers[l].updated) {
+                const int prev=ml->pendingSlots[l];
+                if(prev<0 || unsigned(prev)>=MultiLayerState::kMaxSlots || !ml->nextLayerState[l].active) {
+                    ok=false;break;
+                }
+                const DirectSlot &ds=ml->slots[prev];
+                const LayerCurState &pend=ml->nextLayerState[l];
+                slots[l]=prev;
+                ml->allocatingSlotMask|=(1u<<unsigned(prev));
+                native_dpu::LayerDesc &ld=descs[l];
+                ld.active=true;
+                ld.format=pend.format;
+                ld.transfer=pend.transfer;
+                ld.stride=pend.stride;
+                ld.iova=ds.iova;
+                ld.geom=pend.geom;
+                ld.ubwc=pend.ubwc;
+                ld.video=pend.video;
+                ld.mrEligible=!pend.video.enabled() && !pend.ubwc.active && !pend.geom.scaled() &&
+                              pend.format!=native_dpu::kFmtRgba16f && pend.transfer==0u;
+                ld.surface={ds.physical,ds.midPhysical,ds.lastPhysical,ds.iova,ds.pages,ds.used,ds.anchorPhysical};
+                ++activeCount;
+                continue;
+            }
+            OSObject *surf=plan.layers[l].surface;
+            IOMemoryDescriptor *mem=surf?native_legacy_surface_descriptor(surf):nullptr;
+            if(!surf || !mem || !mem->metaCast("IOMemoryDescriptor")){ok=false;break;}
+            const auto &g=plan.layers[l].geom;
+            const bool isVid=plan.layers[l].video.enabled();
+            const int s=directSlot(surf,mem,g.sx+g.sw,g.sy+g.sh,isVid);
+            if(s<0){ok=false;break;}
+            // Only pre-stage updated surfaces that occupy a distinct slot from shown/pending (triple-buffered).
+            for(unsigned pl=0;pl<native_dpu::kMaxLayers;++pl) {
+                if(s==ml->shownSlots[pl] || s==ml->pendingSlots[pl]){ok=false;break;}
+            }
+            if(!ok)break;
+            slots[l]=s;
+            ml->allocatingSlotMask|=(1u<<unsigned(s));
+            updatedSlots[updatedCount++]=s;
+            const DirectSlot &ds=ml->slots[s];
+            native_dpu::LayerDesc &ld=descs[l];
+            ld.active=true;
+            ld.format=plan.layers[l].format;
+            ld.transfer=plan.layers[l].transfer;
+            ld.geom=g;
+            ld.video=plan.layers[l].video;
+            ld.iova=ds.iova;
+            const bool pitchOk=ds.compMemory?(plan.layers[l].stride<=ds.ubwc.pixelPitch):(plan.layers[l].stride==ds.ubwc.pixelPitch);
+            const bool useUbwc=!isVid && ds.ubwc.active && pitchOk &&
+                               validUbwcCoverage(ds.ubwc,g.sx+g.sw,g.sy+g.sh);
+            if(ds.ubwc.active && !useUbwc){ok=false;break;}
+            ld.ubwc=useUbwc?ds.ubwc:native_dpu::UbwcInfo{};
+            ld.stride=useUbwc?ds.ubwc.pixelPitch:plan.layers[l].stride;
+            ld.mrEligible=!isVid && !ld.ubwc.active && !g.scaled() &&
+                          ld.format!=native_dpu::kFmtRgba16f && ld.transfer==0u;
+            ld.surface={ds.physical,ds.midPhysical,ds.lastPhysical,ds.iova,ds.pages,ds.used,ds.anchorPhysical};
+            ++activeCount;
+        }
+        ml->allocatingSlotMask=0u;
+        if(!ok || activeCount==0u || updatedCount==0u)return;
+        uint32_t resMask=0u;
+        native_dpu::SurfaceKey prepKeys[native_dpu::kMaxLayers]={};
+        uint32_t prepCount=0u;
+        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+            ml->stagedSlots[l]=slots[l];
+            ml->staged.slots[l]=slots[l];
+            ml->staged.updatedSlots[l]=updatedSlots[l];
+            ml->staged.descs[l]=descs[l];
+            if(slots[l]<0)continue;
+            resMask|=(1u<<unsigned(slots[l]));
+            const DirectSlot &ds=ml->slots[slots[l]];
+            if(plan.layers[l].updated && !descs[l].video.enabled() &&
+               (descs[l].geom.scaled() || ds.compMemory!=nullptr)) {
+                prepKeys[prepCount++]=descs[l].surface;
+            }
+        }
+        ml->staged.updatedCount=updatedCount;
+        ml->staged.activeCount=activeCount;
+        ml->staged.background=plan.background;
+        ml->staged.resMask=resMask;
+        ml->staged.active=true;
+        ml->reservedSlotMask=resMask;
+        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+        if(nativeDpuBackendHasV2(ops) && ops->reserveScanout) {
+            ops->reserveScanout(ops->context,prepCount?prepKeys:nullptr,prepCount);
+        }
+        stagedRequest=next;
+        stagedReady=false;
+        stagedE1={};
+        mlAdvanceStagedFence();
+    }
     bool kickOnceMultiLayer(const OriginalLegacySwapRequest *request) {
         if(!ml || !request)return false;
         if(latchRequest){stat(5);return true;}
@@ -4704,6 +4973,7 @@ public:
 #endif
                 latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();armLatchTimer(true);
+                if(gopDirectPipeline)mlTryStageNext();
                 return true;
             }
             ml->pendingHasCounter=false;
@@ -4865,6 +5135,7 @@ public:
 #endif
                 latchRequest=request;transferred=true;
                 latchStart=mach_absolute_time();armLatchTimer(true);
+                if(gopDirectPipeline)mlTryStageNext();
                 return true;
             }
             ml->pendingHasCounter=false;
@@ -4900,8 +5171,9 @@ public:
             transferred=false;
         }
         if(transferred) {
-            if(!ml && gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
-                tryStageNext();
+            if(gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
+                if(ml)mlTryStageNext();
+                else tryStageNext();
                 return;
             }
             stat(2);return;

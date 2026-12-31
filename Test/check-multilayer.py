@@ -415,9 +415,10 @@ struct Display {
     volatile uint32_t *mdp = nullptr;
     bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, shadowValid = false;
     bool directOn = true, directBoot = false, backendActive = true, hasBackendLayout = false, gopHwVblank = false, phase1 = false, latchCoarseWake = false;
-    bool gopVsyncPll = false, gopLatch2Stage = false, vsyncArmed = false, vsyncWantedFlag = false;
+    bool gopVsyncPll = false, gopLatch2Stage = false, gopDirectPipeline = false, vsyncArmed = false, vsyncWantedFlag = false;
     bool timedKickDeferred = false, stagedReady = false, hasPrevConfirmedHash = false;
-    bool wakePollArmed = false, sleeping = false, mmioReady = true;
+    bool wakePollArmed = false, sleeping = false, mmioReady = true, panelPowerOff = false, standbyRequested = false;
+    bool presentNotDueFlag = false;
     void *gpuPresenter = nullptr;
     enum class WakeStatus : uint8_t { Ready, Deferred, Failed };
     WakeStatus forcedWakeStatus = WakeStatus::Ready;
@@ -477,6 +478,7 @@ struct Display {
     const OriginalLegacySwapRequest *fenceFor = nullptr;
     const OriginalLegacySwapRequest *gpuRequest = nullptr;
     const OriginalLegacySwapRequest *stagedRequest = nullptr;
+    const OriginalLegacySwapRequest *firstUntakenReq = nullptr;
     const OriginalLegacySwapRequest *chainKickReq = nullptr;
     Timer latchTimerObj;
     Timer *latchTimer = &latchTimerObj;
@@ -484,6 +486,7 @@ struct Display {
     Timer *vsyncTimer = &vsyncTimerObj;
     Timer fenceTimerObj;
     Timer *fenceTimer = &fenceTimerObj;
+    uint32_t fenceTarget = 0, fenceTarget1 = 0;
     uint64_t fenceSince = 0;
     bool fenceCaptured = false, fenceSlow = false;
     void disarmFenceWatch() {}
@@ -498,7 +501,7 @@ struct Display {
         uint64_t startUs = 0, surfReadyUs = 0, globalReadyUs = 0;
         uint16_t flags = 0;
         uint32_t fenceWaitUs = 0;
-    } pendingE1;
+    } pendingE1, stagedE1;
     struct DirectSlot {
         OSObject *surface;
         IOMemoryDescriptor *memory;
@@ -527,10 +530,13 @@ struct Display {
     bool vsyncWanted() const { return vsyncWantedFlag; }
     const OriginalLegacySwapRequest *pendingSwapRequest() const { return pendingReq; }
     const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *) const { return nullptr; }
+    const OriginalLegacySwapRequest *firstUntaken() const { return firstUntakenReq; }
+    bool presentNotDue(const OriginalLegacySwapRequest *) const { return presentNotDueFlag; }
     uint64_t traceId(const OriginalLegacySwapRequest *) const { return 1; }
     uint64_t seqOf(const OriginalLegacySwapRequest *) const { return 0; }
     void confirmObservedLatch(uint64_t) {}
-    void flipStagedNow() {}
+    void flipStagedNow() { if (ml) mlFlipStagedNow(); }
+    void advanceStagedFence() { if (ml) mlAdvanceStagedFence(); }
     void kickSwapQueue() {
         ++kickCalls;
         if (chainKickReq && !transferred && !latchRequest) {
@@ -1691,6 +1697,198 @@ int main() {
         d.gpuPresenter = nullptr;
         assert(d.kickOnceMultiLayer(&reqBlank));
         assert(d.finishCalls == finishBefore + 1u && d.standbyIfBlankedCalls == 1u);
+    }
+
+    // Test 7j: Multi-layer 3-stage Direct-Scanout Pipeline (overlap GPU fence of Frame N+1 with VBlank latch of Frame N).
+    {
+        uint32_t sRects[4][4] = {{0, 0, 1206, 2622}, {}, {}, {}};
+        uint32_t dRects[4][4] = {{0, 0, 1206, 2622}, {}, {}, {}};
+        auto *mFullC = new IOMemoryDescriptor(0xb8000000ULL, 1206ULL * 4 * 2622 + 4096);
+        auto *sFullC = new FakeSurface(mFullC, 1206, 2622, 1206 * 4, 1206ULL * 4 * 2622, 0x42475241U, 0);
+        mems.push_back(mFullC);
+        surfs.push_back(sFullC);
+        OSObject *surfsA[4] = {&sFull, nullptr, nullptr, nullptr};
+        OSObject *surfsB[4] = {&sFullB, nullptr, nullptr, nullptr};
+        OSObject *surfsC[4] = {sFullC, nullptr, nullptr, nullptr};
+
+        d.gopDirectPipeline = true;
+        d.directBoot = false;
+        d.gpuLayersReady = true;
+        d.firstUntakenReq = nullptr;
+        d.pendingReq = nullptr;
+        d.chainKickReq = nullptr;
+        d.useForcedWakeStatus = false;
+
+        // 7j-A: Triple-buffered 3-stage overlap: Frame 1 latching -> Frame 2 pre-staged & GPU-ready ->
+        //       latchTick() flips Frame 2 immediately with 0 extra fence wait, and chains Frame 3 pre-stage!
+        auto reqP1 = makeMlReq(surfsA, sRects, dRects, 0x8000000fU, 0x8000000eU, 0xff000000U);
+        auto reqP2 = makeMlReq(surfsB, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        auto reqP3 = makeMlReq(surfsC, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqP1));
+        assert(d.validateSwapMultiLayer(&reqP2));
+        assert(d.validateSwapMultiLayer(&reqP3));
+
+        d.pendingReq = &reqP1;
+        d.firstUntakenReq = &reqP2;
+        const unsigned pres0 = gB.presentCalls;
+        assert(d.kickOnceMultiLayer(&reqP1));
+        assert(d.latchRequest == &reqP1 && gB.presentCalls == pres0 + 1u);
+        // mlTryStageNext() pre-staged reqP2 onto a distinct SMMU slot and completed GPU fence immediately!
+        assert(d.stagedRequest == &reqP2 && d.stagedReady);
+        assert(state.stagedSlots[0] >= 0 && state.stagedSlots[0] != state.pendingSlots[0] &&
+               state.stagedSlots[0] != state.shownSlots[0]);
+        assert(state.reservedSlotMask == (1u << unsigned(state.stagedSlots[0])));
+
+        // Frame 1 latches: pendingSwapRequest() is now reqP2, firstUntaken() is reqP3.
+        // latchTick() MUST immediately flip reqP2 via mlFlipStagedNow() and chain-stage reqP3!
+        d.pendingReq = &reqP2;
+        d.firstUntakenReq = &reqP3;
+        ++gB.fc;
+        gB.ctlFlushReg = 0u;
+        gNowUs += 1000ULL;
+        d.latchTick();
+        assert(gB.presentCalls == pres0 + 2u);
+        assert(d.latchRequest == &reqP2 && d.transferred);
+        assert(d.stagedRequest == &reqP3 && d.stagedReady);
+        assert(state.stagedSlots[0] >= 0 && state.stagedSlots[0] != state.pendingSlots[0] &&
+               state.stagedSlots[0] != state.shownSlots[0]);
+
+        // Frame 2 latches -> flips reqP3 immediately, no Frame 4 queued -> stagedRequest clears.
+        d.pendingReq = &reqP3;
+        d.firstUntakenReq = nullptr;
+        ++gB.fc;
+        gB.ctlFlushReg = 0u;
+        gNowUs += 1000ULL;
+        d.latchTick();
+        assert(gB.presentCalls == pres0 + 3u);
+        assert(d.latchRequest == &reqP3 && d.stagedRequest == nullptr && !d.stagedReady);
+        assert(state.reservedSlotMask == 0u);
+
+        // Complete Frame 3 latch cleanly.
+        d.pendingReq = nullptr;
+        ++gB.fc;
+        gB.ctlFlushReg = 0u;
+        gNowUs += 1000ULL;
+        d.latchTick();
+        assert(d.latchRequest == nullptr && !d.transferred && state.reservedSlotMask == 0u);
+
+        // 7j-B: Frame 2 GPU still busy when Frame 1 latches -> latchTick() preserves stagedRequest & reservations,
+        //       then mlAdvanceStagedFence() flips Frame 2 the instant GPU completes.
+        auto reqF1 = makeMlReq(surfsA, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        auto reqF2 = makeMlReq(surfsB, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqF1));
+        assert(d.validateSwapMultiLayer(&reqF2));
+        d.pendingReq = &reqF1;
+        d.firstUntakenReq = nullptr;
+        assert(d.kickOnceMultiLayer(&reqF1));
+        assert(d.latchRequest == &reqF1 && d.stagedRequest == nullptr);
+
+        // Frame 2 arrives mid-latch while GPU is still writing Frame 2.
+        d.gpuLayersReady = false;
+        d.firstUntakenReq = &reqF2;
+        d.mlTryStageNext();
+        assert(d.stagedRequest == &reqF2 && !d.stagedReady);
+        assert(state.reservedSlotMask != 0u);
+
+        // Frame 1 latches while Frame 2 is still GPU-fencing -> MUST NOT flip reqF2 yet, MUST preserve reservedSlotMask!
+        const unsigned presBeforeFence = gB.presentCalls;
+        d.pendingReq = &reqF2;
+        d.firstUntakenReq = nullptr;
+        ++gB.fc;
+        gB.ctlFlushReg = 0u;
+        gNowUs += 1000ULL;
+        d.latchTick();
+        assert(d.latchRequest == nullptr && d.transferred);
+        assert(d.stagedRequest == &reqF2 && !d.stagedReady);
+        assert(state.reservedSlotMask != 0u && gB.presentCalls == presBeforeFence);
+
+        // GPU completes Frame 2 -> advanceStagedFence() immediately flips reqF2!
+        d.gpuLayersReady = true;
+        d.advanceStagedFence();
+        assert(gB.presentCalls == presBeforeFence + 1u);
+        assert(d.latchRequest == &reqF2 && d.stagedRequest == nullptr && !d.stagedReady);
+        assert(state.reservedSlotMask == 0u);
+        d.pendingReq = nullptr;
+        ++gB.fc;
+        gB.ctlFlushReg = 0u;
+        gNowUs += 1000ULL;
+        d.latchTick();
+        assert(d.latchRequest == nullptr && !d.transferred);
+
+        // 7j-C: Safety guards:
+        //   (1) Double-buffered same-slot surface (both pendingSlots and shownSlots) MUST NOT pre-stage.
+        //   (2) Blank swap MUST NOT pre-stage (preserves FIX-44).
+        //   (3) Displaced priority swap (stagedRequest != pendingSwapRequest()) aborts cleanly & releases reservations.
+        //   (4) Deferred/Failed wake in mlFlipStagedNow() releases reservations, clears stagedRequest, never leaks!
+        // Note: after 7j-B completed reqF2 (surfsB), shownSlots[0] is surfsB.
+        auto reqG1 = makeMlReq(surfsA, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        auto reqSamePend = makeMlReq(surfsA, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        auto reqSameShown = makeMlReq(surfsB, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        OSObject *noSurfs[4] = {nullptr, nullptr, nullptr, nullptr};
+        auto reqBlankNext = makeMlReq(noSurfs, sRects, dRects, 0x8000000fU, 0x8000000fU, 0xff000000U);
+        auto reqG2 = makeMlReq(surfsC, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        auto reqPrio = makeMlReq(surfsB, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+        assert(d.validateSwapMultiLayer(&reqG1));
+        assert(d.validateSwapMultiLayer(&reqSamePend));
+        assert(d.validateSwapMultiLayer(&reqSameShown));
+        assert(d.validateSwapMultiLayer(&reqBlankNext));
+        assert(d.validateSwapMultiLayer(&reqG2));
+        assert(d.validateSwapMultiLayer(&reqPrio));
+
+        d.pendingReq = &reqG1;
+        d.firstUntakenReq = &reqSamePend;
+        assert(d.kickOnceMultiLayer(&reqG1));
+        assert(d.stagedRequest == nullptr); // same slot as pendingSlots[0] -> rejected!
+
+        d.firstUntakenReq = &reqSameShown;
+        d.mlTryStageNext();
+        assert(d.stagedRequest == nullptr); // same slot as shownSlots[0] -> rejected!
+
+        d.firstUntakenReq = &reqBlankNext;
+        d.mlTryStageNext();
+        assert(d.stagedRequest == nullptr); // blank swap -> NEVER pre-staged!
+
+        // Stage reqG2 (distinct 3rd slot surfsC), then simulate priority swap reqPrio replacing head before latch completes.
+        d.firstUntakenReq = &reqG2;
+        d.mlTryStageNext();
+        assert(d.stagedRequest == &reqG2 && d.stagedReady);
+        d.pendingReq = &reqPrio;
+        d.firstUntakenReq = nullptr;
+        const unsigned kicksBeforePrio = d.kickCalls;
+        ++gB.fc;
+        gB.ctlFlushReg = 0u;
+        gNowUs += 1000ULL;
+        d.latchTick();
+        assert(d.stagedRequest == nullptr && !d.stagedReady && state.reservedSlotMask == 0u);
+        assert(d.kickCalls == kicksBeforePrio + 1u);
+
+        // Now shownSlots[0] is surfsA; kick reqPrio (surfsB) and stage reqG2 (surfsC), then verify Deferred wake
+        // in mlFlipStagedNow() releases reservations, clears stagedRequest, and arms wake poll cleanly.
+        d.pendingReq = &reqPrio;
+        d.firstUntakenReq = &reqG2;
+        assert(d.kickOnceMultiLayer(&reqPrio));
+        assert(d.stagedRequest == &reqG2 && d.stagedReady);
+        d.pendingReq = &reqG2;
+        d.firstUntakenReq = nullptr;
+        d.useForcedWakeStatus = true;
+        d.forcedWakeStatus = Display::WakeStatus::Deferred;
+        d.wakePollArms = 0;
+        ++gB.fc;
+        gB.ctlFlushReg = 0u;
+        gNowUs += 1000ULL;
+        d.latchTick();
+        assert(d.stagedRequest == nullptr && !d.stagedReady && state.reservedSlotMask == 0u);
+        assert(!d.transferred && d.wakePollArms == 1u);
+
+        // Clean up unused validated plans and restore flags.
+        d.useForcedWakeStatus = false;
+        d.gopDirectPipeline = false;
+        d.pendingReq = nullptr;
+        d.firstUntakenReq = nullptr;
+        d.removeValidated(&reqSamePend);
+        d.removeValidated(&reqSameShown);
+        d.removeValidated(&reqBlankNext);
+        d.removeValidated(&reqG2);
     }
 
     /* Cleanup allocated mock slots cleanly for LeakSanitizer. */
